@@ -1,0 +1,283 @@
+name: CodeQL Advanced
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '40 19 * * 1'
+  workflow_dispatch:
+    inputs:
+      export_graphs:
+        description: 'Export Java/Kotlin method, call, control and data flow CSV files on main'
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: java-kotlin
+            build: manual
+            extra_suite: codeql/java-queries:codeql-suites/java-code-quality-extended.qls
+          - language: actions
+            build: none
+            extra_suite: ''
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          overwrite-settings: false
+
+      - name: Initialize CodeQL
+        id: init
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build }}
+          queries: security-and-quality
+          packs: ${{ matrix.extra_suite }}
+
+      # A fresh hosted runner builds every active reactor module, including test sources.
+      - name: Compile Maven project and tests without running tests
+        if: matrix.language == 'java-kotlin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f ./mvnw ]]; then
+            bash ./mvnw --batch-mode --no-transfer-progress -DskipTests test-compile
+          else
+            mvn --batch-mode --no-transfer-progress -DskipTests test-compile
+          fi
+
+      - name: Analyze and publish findings to GitHub Code Scanning
+        id: analyze
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
+          output: ${{ runner.temp }}/codeql-sarif
+          upload-database: false
+          wait-for-processing: true
+
+      - name: Save SARIF on main
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: codeql-sarif-${{ matrix.language }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codeql-sarif/*.sarif
+          if-no-files-found: error
+          retention-days: 7
+
+      # Only export architecture reports from main. Keep source and the database off artifacts.
+      - name: Query JVM application structure and value flow
+        id: graphs
+        if: >-
+          matrix.language == 'java-kotlin' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'schedule' ||
+          (github.event_name == 'workflow_dispatch' && inputs.export_graphs))
+        shell: bash
+        env:
+          CODEQL_CLI: ${{ steps.init.outputs.codeql-path }}
+          DATABASES: ${{ steps.analyze.outputs.db-locations }}
+        run: |
+          set -euo pipefail
+          cli="$CODEQL_CLI"
+          db=$(jq -er '.java // .["java-kotlin"] // empty' <<< "$DATABASES")
+          test -f "$db/codeql-database.yml"
+          work=$(mktemp -d "$RUNNER_TEMP/jvm-flow.XXXXXXXX")
+          queries="$work/queries"
+          reports="$RUNNER_TEMP/jvm-reports"
+          mkdir -p "$queries" "$reports"
+
+          # Match the Java libraries shipped with the installed CodeQL query suite.
+          "$cli" resolve queries codeql/java-queries:codeql-suites/java-code-scanning.qls > "$work/suite.txt"
+          pack=$(dirname "$(head -n 1 "$work/suite.txt")")
+          while [[ "$pack" != / && ! -f "$pack/codeql-pack.lock.yml" ]]; do
+            pack=$(dirname "$pack")
+          done
+          test -f "$pack/codeql-pack.lock.yml"
+          sed 's/^compiled: true$/compiled: false/' "$pack/codeql-pack.lock.yml" > "$queries/codeql-pack.lock.yml"
+          cat > "$queries/qlpack.yml" <<'PACK'
+          name: local/jvm-flow-reports
+          version: 0.0.1
+          dependencies:
+            codeql/java-all: "*"
+            codeql/controlflow: "*"
+          PACK
+          libs=()
+          if [[ -d "$pack/.codeql/libraries" ]]; then
+            libs=(--additional-packs="$pack/.codeql/libraries")
+          fi
+
+          cat > "$queries/Project.qll" <<'QL'
+          import java
+
+          string whereAt(Location l) {
+            result = l.getFile().getRelativePath() + ":" + l.getStartLine().toString() + ":" +
+              l.getStartColumn().toString() + ":" + l.getEndLine().toString() + ":" +
+              l.getEndColumn().toString()
+          }
+
+          string label(Callable c) {
+            result = c.getDeclaringType().getErasure().getTypeDescriptor() + "#" +
+              any(string n | if c instanceof Constructor then n = "<init>" else n = c.getName()) +
+              "(" + concat(int i, Parameter p | p = c.getParameter(i) |
+                p.getType().getErasure().getTypeDescriptor(), "" order by i) + ")" +
+              c.getReturnType().getErasure().getTypeDescriptor()
+          }
+
+          string origin(Callable c) {
+            if c.isCompilerGenerated() then result = "generated"
+            else if c.fromSource() then result = "source" else result = "external"
+          }
+          QL
+
+          cat > "$queries/methods.ql" <<'QL'
+          import Project
+
+          from Callable c
+          where c.fromSource()
+          select c as methodId, label(c) as signature, whereAt(c.getLocation()) as position,
+            origin(c) as provenance, c.getNumberOfParameters() as parameters
+          QL
+
+          cat > "$queries/calls.ql" <<'QL'
+          import Project
+          import semmle.code.java.dispatch.VirtualDispatch as Dispatch
+
+          from Call site, string relation, string target
+          where
+            site.getCaller().fromSource() and
+            (
+              relation = "declared" and target = label(site.getCallee().getSourceDeclaration())
+              or
+              relation = "possible" and target = label(Dispatch::viableCallable(site).getSourceDeclaration())
+              or
+              relation = "unresolved" and not exists(site.getCallee()) and target = "?"
+            )
+          select site as callId, whereAt(site.getLocation()) as position, label(site.getCaller()) as caller,
+            origin(site.getCaller()) as provenance, relation, target
+          QL
+
+          cat > "$queries/control-flow.ql" <<'QL'
+          import Project
+          import codeql.controlflow.SuccessorType
+
+          string positionOf(ControlFlowNode n) {
+            result = whereAt(n.getLocation()) or
+            not exists(whereAt(n.getLocation())) and result = "synthetic"
+          }
+
+          from ControlFlowNode a, ControlFlowNode b, SuccessorType edge
+          where a.getEnclosingCallable().fromSource() and b = a.getASuccessor(edge)
+          select label(a.getEnclosingCallable()) as method, a as sourceId, positionOf(a) as sourcePosition,
+            edge.toString() as kind, b as targetId, positionOf(b) as targetPosition
+          QL
+
+          cat > "$queries/FlowNodes.qll" <<'QL'
+          import Project
+          import semmle.code.java.dataflow.DataFlow
+
+          string nodeKind(DataFlow::Node n) {
+            result = n.asExpr().getAPrimaryQlClass()
+            or result = "parameter#" + n.asParameter().getPosition().toString()
+            or not exists(n.asParameter()) and not exists(n.asExpr()) and result = "implicit"
+          }
+
+          string nodePosition(DataFlow::Node n) {
+            result = whereAt(n.getLocation()) or
+            not exists(whereAt(n.getLocation())) and result = "synthetic"
+          }
+          QL
+
+          cat > "$queries/local-flow.ql" <<'QL'
+          import FlowNodes
+
+          from DataFlow::Node a, DataFlow::Node b
+          where
+            a.getEnclosingCallable().fromSource() and DataFlow::localFlowStep(a, b)
+          select label(a.getEnclosingCallable()) as method, a as sourceId, nodeKind(a) as sourceKind,
+            nodePosition(a) as sourcePosition, b as targetId, nodeKind(b) as targetKind,
+            nodePosition(b) as targetPosition
+          QL
+
+          cat > "$queries/global-flow.ql" <<'QL'
+          import FlowNodes
+
+          module Scope implements DataFlow::ConfigSig {
+            predicate isSource(DataFlow::Node n) {
+              n.getEnclosingCallable().fromSource() and
+              (exists(n.asParameter()) or n.asExpr() instanceof Call)
+            }
+            predicate isSink(DataFlow::Node n) {
+              n.getEnclosingCallable().fromSource() and
+              (exists(n.asParameter()) or n.asExpr() instanceof Call or
+               n.asExpr() instanceof Assignment or n.asExpr() = any(ReturnStmt r).getExpr())
+            }
+          }
+
+          module Values = DataFlow::Global<Scope>;
+
+          from DataFlow::Node a, DataFlow::Node b
+          where a != b and Values::flow(a, b)
+          select a as sourceId, label(a.getEnclosingCallable()) as sourceMethod, nodeKind(a) as sourceKind,
+            nodePosition(a) as sourcePosition, b as targetId, label(b.getEnclosingCallable()) as targetMethod,
+            nodeKind(b) as targetKind, nodePosition(b) as targetPosition
+          QL
+
+          # Entity IDs only distinguish nodes within an analysis. Avoid printing source literals.
+          for report in methods calls control-flow local-flow global-flow; do
+            echo "Generating $report"
+            "$cli" query run "${libs[@]}" --database="$db" --threads=0 \
+              --output="$work/$report.bqrs" "$queries/$report.ql"
+            "$cli" bqrs decode --format=csv --entities=id \
+              --output="$reports/$report.csv" "$work/$report.bqrs"
+          done
+          python3 - "$reports" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import csv, pathlib, sys
+          print("### JVM analysis")
+          print("| Report | Rows |")
+          print("|---|---:|")
+          for path in sorted(pathlib.Path(sys.argv[1]).glob("*.csv")):
+              with path.open(encoding="utf-8-sig", newline="") as f:
+                  rows = csv.reader(f)
+                  next(rows)
+                  count = sum(1 for row in rows)
+              print(f"| {path.stem} | {count} |")
+              if path.stem == "methods" and count == 0:
+                  raise SystemExit("No source methods found in the JVM database")
+          PY
+
+      - name: Save JVM reports
+        if: steps.graphs.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: codeql-jvm-reports-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jvm-reports/*.csv
+          if-no-files-found: error
+          retention-days: 7
